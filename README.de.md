@@ -45,6 +45,10 @@ Ein **Bring Your Own Game (BYOG)** Clean-Room Android-Port (`arm64-v8a`) für **
 4. *(Optional)* **ARM64 Lazy-JIT-Selbsttest starten** zum Prüfen von `DllMain` + `il2cpp_init` und Vorwärmen des JIT-Caches.
 5. **Schedule I starten (Vulkan)** antippen.
 
+## Grafik & Leistung
+
+Im Launcher unter **Grafik & Leistung**: Profil (Auto, Legion Tab Gen 5, Ausgewogen, Leistung, Qualität, Akku sparen, Benutzerdefiniert), FPS-Limit, Render-Auflösung, Grafikqualität, Detaildistanz, Texturqualität, Schatten und FPS-Anzeige. Die Werte überschreiben das Grafikmenü im Spiel. Auf dem **Lenovo Legion Tab Gen 5** wählt „Auto“ automatisch 60 FPS bei 120 Hz und 67 % Render-Auflösung.
+
 ## Multiplayer (LAN & eigener Relay-Server)
 
 - **Gleiches WLAN / LAN (Zero-Config):**

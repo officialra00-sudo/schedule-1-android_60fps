@@ -26,6 +26,7 @@ import android.view.WindowManager;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -96,6 +97,13 @@ public class LauncherActivity extends Activity {
     private Button vkRemoveBtn;
     private List<VulkanDriverManager.Option> vkOptions;
     private boolean vkSpinnerBinding = false;
+
+    /* Graphics & Performance UI */
+    private GraphicsSettings.Config gfxCfg;
+    private Spinner gfxProfileSpinner, gfxFpsSpinner, gfxScaleSpinner, gfxQualitySpinner, gfxLodSpinner, gfxTexSpinner;
+    private CheckBox gfxShadowsBox, gfxOverlayBox;
+    private TextView gfxInfoText;
+    private boolean gfxBinding = false;
 
     /* Multiplayer UI */
     private EditText mpNameEdit;
@@ -237,6 +245,9 @@ public class LauncherActivity extends Activity {
         /* ---- Vulkan Driver Section ---- */
         buildVulkanDriverSection(root);
 
+        /* ---- Graphics & Performance Section ---- */
+        buildGraphicsSection(root);
+
         /* ---- Multiplayer Section (LAN / Custom Relay Server) ---- */
         buildMultiplayerSection(root);
 
@@ -356,6 +367,149 @@ public class LauncherActivity extends Activity {
         card.addView(vkBtnRow);
         root.addView(card);
         refreshVulkanDriverUi();
+    }
+
+    private Spinner makeGfxSpinner(LinearLayout card, int labelRes, int arrayRes) {
+        card.addView(makeFieldLabel(getString(labelRes)));
+        Spinner sp = new Spinner(this);
+        ArrayAdapter<String> ad = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item,
+            getResources().getStringArray(arrayRes));
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        sp.setAdapter(ad);
+        sp.setBackground(roundedRect("#1E293B", "#334155", dp(6)));
+        sp.setPadding(dp(8), dp(6), dp(8), dp(6));
+        sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                if (view instanceof TextView) ((TextView) view).setTextColor(Color.WHITE);
+                onGfxChanged(sp);
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        });
+        card.addView(sp);
+        return sp;
+    }
+
+    private CheckBox makeGfxCheck(LinearLayout card, int labelRes) {
+        CheckBox cb = new CheckBox(this);
+        cb.setText(labelRes);
+        cb.setTextColor(Color.parseColor("#E2E8F0"));
+        cb.setTextSize(13f);
+        cb.setPadding(dp(4), dp(6), 0, dp(2));
+        cb.setOnCheckedChangeListener((b, checked) -> onGfxChanged(cb));
+        card.addView(cb);
+        return cb;
+    }
+
+    private void buildGraphicsSection(LinearLayout root) {
+        TextView heading = new TextView(this);
+        heading.setText(R.string.gfx_section_title);
+        heading.setTextColor(Color.parseColor("#CBD5E1"));
+        heading.setTextSize(13f);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        heading.setPadding(0, dp(18), 0, dp(6));
+        root.addView(heading);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(roundedRect("#131D26", "#233240", dp(10)));
+        card.setPadding(dp(14), dp(6), dp(14), dp(12));
+
+        gfxProfileSpinner = makeGfxSpinner(card, R.string.gfx_label_profile, R.array.gfx_profile_labels);
+        gfxInfoText = new TextView(this);
+        gfxInfoText.setTextColor(Color.parseColor("#38BDF8"));
+        gfxInfoText.setTextSize(11.5f);
+        gfxInfoText.setPadding(0, dp(6), 0, 0);
+        card.addView(gfxInfoText);
+        gfxFpsSpinner = makeGfxSpinner(card, R.string.gfx_label_fps, R.array.gfx_fps_labels);
+        gfxScaleSpinner = makeGfxSpinner(card, R.string.gfx_label_scale, R.array.gfx_scale_labels);
+        gfxQualitySpinner = makeGfxSpinner(card, R.string.gfx_label_quality, R.array.gfx_quality_labels);
+        gfxLodSpinner = makeGfxSpinner(card, R.string.gfx_label_lod, R.array.gfx_lod_labels);
+        gfxTexSpinner = makeGfxSpinner(card, R.string.gfx_label_textures, R.array.gfx_tex_labels);
+        gfxShadowsBox = makeGfxCheck(card, R.string.gfx_label_shadows);
+        gfxOverlayBox = makeGfxCheck(card, R.string.gfx_label_overlay);
+
+        TextView note = new TextView(this);
+        note.setText(R.string.gfx_note);
+        note.setTextColor(Color.parseColor("#94A3B8"));
+        note.setTextSize(11f);
+        note.setPadding(0, dp(8), 0, 0);
+        card.addView(note);
+
+        root.addView(card);
+        gfxCfg = GraphicsSettings.load(this, prefs);
+        bindGfxUi();
+    }
+
+    /** Pushes gfxCfg into the widgets without triggering change handling. */
+    private void bindGfxUi() {
+        if (gfxProfileSpinner == null || gfxCfg == null) return;
+        gfxBinding = true;
+        gfxProfileSpinner.setSelection(GraphicsSettings.indexOf(GraphicsSettings.PROFILE_IDS, gfxCfg.profile), false);
+        gfxFpsSpinner.setSelection(GraphicsSettings.indexOf(GraphicsSettings.FPS_VALUES, gfxCfg.fps, 3), false);
+        gfxScaleSpinner.setSelection(GraphicsSettings.indexOf(GraphicsSettings.SCALE_VALUES, gfxCfg.scalePct, 0), false);
+        gfxQualitySpinner.setSelection(GraphicsSettings.indexOf(GraphicsSettings.QUALITY_VALUES, gfxCfg.quality, 0), false);
+        gfxLodSpinner.setSelection(GraphicsSettings.indexOf(GraphicsSettings.LOD_VALUES, gfxCfg.lodX100, 0), false);
+        gfxTexSpinner.setSelection(GraphicsSettings.indexOf(GraphicsSettings.TEX_VALUES, gfxCfg.texLimit, 0), false);
+        gfxShadowsBox.setChecked(gfxCfg.shadows);
+        gfxOverlayBox.setChecked(gfxCfg.fpsOverlay);
+        gfxBinding = false;
+        updateGfxInfo();
+    }
+
+    private void onGfxChanged(View src) {
+        if (gfxBinding || gfxCfg == null) return;
+        if (src == gfxProfileSpinner) {
+            int pos = gfxProfileSpinner.getSelectedItemPosition();
+            String id = GraphicsSettings.PROFILE_IDS[Math.max(0, Math.min(pos, GraphicsSettings.PROFILE_IDS.length - 1))];
+            if (!id.equals(gfxCfg.profile)) {
+                GraphicsSettings.applyProfile(this, gfxCfg, id);
+                GraphicsSettings.save(prefs, gfxCfg);
+                bindGfxUi();
+            }
+            return;
+        }
+        if (src == gfxOverlayBox) {
+            gfxCfg.fpsOverlay = gfxOverlayBox.isChecked(); /* overlay never changes the profile */
+        } else {
+            GraphicsSettings.Config before = gfxCfg.copy();
+            gfxCfg.fps = GraphicsSettings.FPS_VALUES[gfxFpsSpinner.getSelectedItemPosition()];
+            gfxCfg.scalePct = GraphicsSettings.SCALE_VALUES[gfxScaleSpinner.getSelectedItemPosition()];
+            gfxCfg.quality = GraphicsSettings.QUALITY_VALUES[gfxQualitySpinner.getSelectedItemPosition()];
+            gfxCfg.lodX100 = GraphicsSettings.LOD_VALUES[gfxLodSpinner.getSelectedItemPosition()];
+            gfxCfg.texLimit = GraphicsSettings.TEX_VALUES[gfxTexSpinner.getSelectedItemPosition()];
+            gfxCfg.shadows = gfxShadowsBox.isChecked();
+            boolean changed = before.fps != gfxCfg.fps || before.scalePct != gfxCfg.scalePct
+                || before.quality != gfxCfg.quality || before.lodX100 != gfxCfg.lodX100
+                || before.texLimit != gfxCfg.texLimit || before.shadows != gfxCfg.shadows;
+            if (!changed) return; /* deferred Spinner callbacks after binding */
+            if (!GraphicsSettings.PROFILE_CUSTOM.equals(gfxCfg.profile)) {
+                gfxCfg.profile = GraphicsSettings.PROFILE_CUSTOM;
+                gfxBinding = true;
+                gfxProfileSpinner.setSelection(GraphicsSettings.indexOf(GraphicsSettings.PROFILE_IDS, gfxCfg.profile), false);
+                gfxBinding = false;
+            }
+        }
+        GraphicsSettings.save(prefs, gfxCfg);
+        updateGfxInfo();
+    }
+
+    private void updateGfxInfo() {
+        if (gfxInfoText == null || gfxCfg == null) return;
+        int[] panel = GraphicsSettings.nativePanelSize(this);
+        int pw = Math.max(panel[0], panel[1]), ph = Math.min(panel[0], panel[1]);
+        int rw = (pw * gfxCfg.scalePct / 100) & ~1, rh = (ph * gfxCfg.scalePct / 100) & ~1;
+        String device = GraphicsSettings.isLegionTab3k(this)
+            ? getString(R.string.gfx_device_legion) : (Build.MANUFACTURER + " " + Build.MODEL);
+        StringBuilder sb = new StringBuilder();
+        sb.append(getString(R.string.gfx_info_device, device, Math.round(GraphicsSettings.maxRefreshRate(this))));
+        if (GraphicsSettings.PROFILE_AUTO.equals(gfxCfg.profile)) {
+            String resolved = GraphicsSettings.resolveAuto(this);
+            String[] labels = getResources().getStringArray(R.array.gfx_profile_labels);
+            sb.append('\n').append(getString(R.string.gfx_info_auto,
+                labels[GraphicsSettings.indexOf(GraphicsSettings.PROFILE_IDS, resolved)]));
+        }
+        sb.append('\n').append(getString(R.string.gfx_info_render, rw, rh, pw, ph));
+        gfxInfoText.setText(sb.toString());
     }
 
     private void refreshVulkanDriverUi() {
@@ -531,6 +685,7 @@ public class LauncherActivity extends Activity {
           .append(" (Android ").append(Build.VERSION.RELEASE).append(", API ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("GPU: ").append(probeGpuLabel()).append("\n");
         sb.append("Vulkan Driver: ").append(VulkanDriverManager.describeActive(this, vkCfg)).append("\n");
+        if (gfxCfg != null) sb.append("Graphics: ").append(gfxCfg.describe()).append("\n");
         File obbFile = getMainObbFile();
         sb.append("OBB: ").append(obbFile.exists() ? (obbFile.getName() + " (" + formatBytes(obbFile.length()) + ")") : ("MISSING (" + obbFile.getName() + ")"))
           .append(" | GA: ").append(getGameAssemblyFile().exists() ? formatBytes(getGameAssemblyFile().length()) : "MISSING").append("\n");
@@ -1713,6 +1868,7 @@ public class LauncherActivity extends Activity {
             i.putExtra("s1_mp_join_port", directJoinPort > 0 ? directJoinPort : DEFAULT_MP_PORT);
         }
         i.putExtra("s1_mp_join_lobby", joinLobbyId);
+        if (gfxCfg != null) GraphicsSettings.putExtras(i, gfxCfg);
         startActivity(i);
     }
 }

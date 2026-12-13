@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Graphics & Performance Settings + Lenovo Legion Tab Gen 5 Profile
+- **New launcher section "Graphics & Performance" (EN/DE)**: FPS limit (30/45/60/90/120/display max), render resolution (50–100 %), graphics quality (Low–Ultra), detail distance (LOD bias), texture quality, shadows on/off and an in-game FPS counter. Profiles: Auto, Legion Tab Gen 5, Balanced, Performance, Quality, Battery saver, Custom.
+- **Enforced at the Unity iCall boundary** (`runtime/s1_il2cpp_so.c`, `s1_gfx_*`): the game's own calls to `Application.targetFrameRate`, `QualitySettings.vSyncCount/SetQualityLevel/lodBias/globalTextureMipmapLimit`, `Screen.SetResolution` are rewritten to the launcher values and re-asserted on the Unity main thread every 3 s (SetQualityLevel resets per-level values). Shadows off makes `Light.shadows` report `None`, so URP skips the shadow-map passes.
+- **Render scale** via `Screen.SetResolution` relative to the physical panel (Android scales the swapchain in the compositor).
+- **Judder-free refresh rate**: the game window requests a display mode whose refresh rate is an integer multiple of the FPS limit (60 FPS → 120 Hz on 120/144/165 Hz panels instead of uneven 165 Hz).
+- **Lenovo Legion Tab Gen 5 auto profile** (Lenovo + 3040×1904 panel, also matches Gen 4): 60 FPS on 120 Hz, 67 % render scale (≈2036×1274, ~55 % fewer pixels than native 3K at 408 ppi), quality High, full textures, shadows on.
+- **Android 13+ game modes** (`res/xml/game_mode_config.xml`): Battery / Performance mode from Game Dashboard or vendor launchers selects the matching profile when the profile is set to Auto.
+- Diagnostic log header now includes the active graphics settings.
+
 ## 0.4.7 — Native Crash Backtrace & Android 11–16 Exit Diagnostics + Mali/Non-Adreno GPU Detection (2026-12-10)
 - **Native Crash Backtrace Capture (`crash.log`) for Silent `:game` Exits (#2, #4)**:
   - Installed an async-signal-safe `SA_SIGINFO | SA_ONSTACK` signal handler (`SIGSEGV`/`SIGABRT`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP`) in `runtime/s1_il2cpp_so.c` that writes exact signal, fault address, ARM64 registers (`PC`/`LR`/`SP`/`FP`/`X0-X3`), `dladdr()` library+symbol offsets, `_Unwind_Backtrace` stack frames, and last thread `il2cpp_*` / iCall breadcrumbs to `crash.log` (while chaining cleanly to `libsigchain`/Unity/Android tombstoned).

@@ -1,12 +1,20 @@
 package com.schedule1.recomp;
 
 import android.content.Context;
+import android.graphics.Color;
+import android.graphics.Typeface;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.TextView;
 import com.unity3d.player.UnityPlayerActivity;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -430,9 +438,66 @@ public class Schedule1UnityActivity extends UnityPlayerActivity {
             ensureStreamingAssetsExtracted(data);
             Schedule1Bridge.nativeConfigure(dll, data);
         }
+        gfxConfig = GraphicsSettings.fromIntent(getIntent());
+        int gfxFps = 0;
+        if (gfxConfig != null) {
+            try {
+                gfxFps = GraphicsSettings.effectiveFps(this, gfxConfig);
+                int[] panel = GraphicsSettings.nativePanelSize(this);
+                Schedule1Bridge.nativeConfigureGraphics(
+                    gfxFps, gfxConfig.scalePct, gfxConfig.quality, gfxConfig.lodX100,
+                    gfxConfig.texLimit, !gfxConfig.shadows, panel[0], panel[1]);
+                Log.i(TAG, "[gfx] " + gfxConfig.describe() + " -> targetFps=" + gfxFps
+                    + " panel=" + panel[0] + "x" + panel[1]);
+            } catch (Throwable t) {
+                Log.w(TAG, "nativeConfigureGraphics failed: " + t);
+            }
+        }
         detectInitialGamepad();
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (gfxConfig != null) {
+            GraphicsSettings.applyDisplayMode(this, gfxFps);
+            if (gfxConfig.fpsOverlay) installFpsOverlay();
+        }
+    }
+
+    private GraphicsSettings.Config gfxConfig;
+    private TextView fpsOverlay;
+    private final Handler fpsHandler = new Handler(Looper.getMainLooper());
+    private final Runnable fpsTick = new Runnable() {
+        @Override public void run() {
+            if (fpsOverlay == null) return;
+            float fps = 0f;
+            try { fps = Schedule1Bridge.nativeGetFps(); } catch (Throwable ignored) {}
+            fpsOverlay.setText(fps > 0f ? String.format(java.util.Locale.US, "%.0f FPS", fps) : "-- FPS");
+            fpsOverlay.setTextColor(fps >= 55f ? Color.parseColor("#4ADE80")
+                : (fps >= 28f ? Color.parseColor("#FACC15") : Color.parseColor("#F87171")));
+            fpsHandler.postDelayed(this, 500);
+        }
+    };
+
+    /** Small non-interactive FPS counter (real Unity frame rate from Time.frameCount). */
+    private void installFpsOverlay() {
+        try {
+            fpsOverlay = new TextView(this);
+            fpsOverlay.setTextSize(12f);
+            fpsOverlay.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            fpsOverlay.setBackgroundColor(Color.argb(110, 0, 0, 0));
+            int pad = Math.round(4 * getResources().getDisplayMetrics().density);
+            fpsOverlay.setPadding(pad * 2, pad, pad * 2, pad);
+            fpsOverlay.setFocusable(false);
+            fpsOverlay.setClickable(false);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
+            lp.leftMargin = pad * 3;
+            lp.topMargin = pad * 3;
+            addContentView(fpsOverlay, lp);
+            fpsHandler.post(fpsTick);
+        } catch (Throwable t) {
+            Log.w(TAG, "FPS overlay failed: " + t);
+        }
     }
 
     @Override
@@ -455,6 +520,7 @@ public class Schedule1UnityActivity extends UnityPlayerActivity {
 
     @Override
     protected void onDestroy() {
+        fpsHandler.removeCallbacks(fpsTick);
         try {
             Schedule1Bridge.nativeFlushJitCache();
             Schedule1Bridge.nativeShutdownMultiplayer();

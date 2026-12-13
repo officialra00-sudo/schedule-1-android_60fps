@@ -26,6 +26,10 @@ public final class Schedule1Bridge {
         String mode, String driverDir, String driverLib, String driverName, String tempDir);
     public static native String nativeGetVulkanDriverSummary();
     public static native String nativeGetGpuSummary();
+    public static native void nativeConfigureGraphics(
+        int fps, int scalePct, int quality, int lodBiasX100,
+        int texLimit, boolean shadowsOff, int nativeWidth, int nativeHeight);
+    public static native float nativeGetFps();
     public static native void nativeResetGamepad();
     public static native void nativeUpdateGamepad(
         int buttons, int leftTrigger, int rightTrigger,

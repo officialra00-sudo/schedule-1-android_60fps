@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -51,6 +52,7 @@ typedef struct {
     char name[192];
     void *native_fn;
     char sig[32];
+    uint8_t gfx; /* S1GX_* graphics/performance override hook kind */
 } S1NativeICall;
 
 static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -507,6 +509,8 @@ static uint64_t s1_get_streaming_assets_path(void) {
     return (uint64_t)(uintptr_t)il2cpp_string_new(wpath);
 }
 
+static uint8_t s1_gfx_classify_icall(const char *name);
+
 static uint64_t register_native_icall_sig(const char *name, void *native_fn, const char *override_sig) {
     if (name && !strcmp(name, "UnityEngine.Application::get_streamingAssetsPath")) {
         native_fn = (void *)(uintptr_t)s1_get_streaming_assets_path;
@@ -527,6 +531,7 @@ static uint64_t register_native_icall_sig(const char *name, void *native_fn, con
     size_t idx = g_icall_count++;
     snprintf(g_icalls[idx].name, sizeof(g_icalls[idx].name), "%s", name);
     g_icalls[idx].native_fn = native_fn;
+    g_icalls[idx].gfx = s1_gfx_classify_icall(name);
     snprintf(g_icalls[idx].sig, sizeof(g_icalls[idx].sig), "%s", override_sig ? override_sig : lookup_icall_sig(name));
     pthread_mutex_unlock(&g_init_lock);
     return S1_ICALL_THUNK_BASE + (uint64_t)idx * 16;
@@ -541,6 +546,264 @@ static uint64_t register_native_icall(const char *name, void *native_fn) {
 static __thread sigjmp_buf g_icall_jmp[16];
 static __thread int g_icall_depth = 0;
 static __thread uint64_t g_icall_raised_ex = 0;
+
+/* ===== Graphics & performance overrides (launcher "Graphics & Performance") =====
+ * Values come from the launcher via JNI (nativeConfigureGraphics). They are enforced at the
+ * Unity iCall boundary, so every caller (the game's own settings menu, URP, save-file loader)
+ * gets the user's values, and they are re-applied periodically on the Unity main thread
+ * (Time::* getters run there every frame) because SetQualityLevel() resets per-level values. */
+enum {
+    S1GX_NONE = 0,
+    S1GX_TICK,           /* UnityEngine.Time::* getters: main thread, every frame */
+    S1GX_SET_TARGET_FPS, /* Application::set_targetFrameRate */
+    S1GX_SET_VSYNC,      /* QualitySettings::set_vSyncCount */
+    S1GX_SET_QUALITY,    /* QualitySettings::SetQualityLevel */
+    S1GX_SET_LOD_BIAS,   /* QualitySettings::set_lodBias */
+    S1GX_SET_TEX_LIMIT,  /* QualitySettings::set_globalTextureMipmapLimit / set_masterTextureLimit */
+    S1GX_SET_RESOLUTION, /* Screen::SetResolution_Injected */
+    S1GX_GET_SHADOWS     /* Light::get_shadows (URP reads it to decide shadow-map passes) */
+};
+
+typedef struct {
+    volatile int configured;
+    int fps;            /* 0 = game default, >0 = target frame rate */
+    int scale_pct;      /* render resolution in % of the native panel (100 = untouched) */
+    int quality;        /* -1 = game default, 0..3 = Low/Medium/High/Ultra */
+    float lod_bias;     /* 0 = game default */
+    int tex_limit;      /* -1 = game default, 0 = full, 1 = half, 2 = quarter */
+    int shadows_off;
+    int native_w, native_h;
+} S1GfxConfig;
+
+static S1GfxConfig g_gfx;
+static volatile int g_gfx_force_apply = 0;
+static volatile int g_gfx_fps_x10 = 0;
+static int g_gfx_res_attempts = 0;
+static __thread int t_gfx_in_apply = 0;
+
+static int s1_gfx_base_eq(const char *name, const char *base) {
+    size_t n = strlen(base);
+    return strncmp(name, base, n) == 0 && (name[n] == '\0' || name[n] == '(');
+}
+
+static uint8_t s1_gfx_classify_icall(const char *name) {
+    if (!name || name[0] != 'U') return S1GX_NONE;
+    if (!strncmp(name, "UnityEngine.Time::get_", 22)) return S1GX_TICK;
+    if (s1_gfx_base_eq(name, "UnityEngine.Application::set_targetFrameRate")) return S1GX_SET_TARGET_FPS;
+    if (s1_gfx_base_eq(name, "UnityEngine.QualitySettings::set_vSyncCount")) return S1GX_SET_VSYNC;
+    if (s1_gfx_base_eq(name, "UnityEngine.QualitySettings::SetQualityLevel")) return S1GX_SET_QUALITY;
+    if (s1_gfx_base_eq(name, "UnityEngine.QualitySettings::set_lodBias")) return S1GX_SET_LOD_BIAS;
+    if (s1_gfx_base_eq(name, "UnityEngine.QualitySettings::set_globalTextureMipmapLimit") ||
+        s1_gfx_base_eq(name, "UnityEngine.QualitySettings::set_masterTextureLimit")) return S1GX_SET_TEX_LIMIT;
+    if (s1_gfx_base_eq(name, "UnityEngine.Screen::SetResolution_Injected")) return S1GX_SET_RESOLUTION;
+    if (s1_gfx_base_eq(name, "UnityEngine.Light::get_shadows")) return S1GX_GET_SHADOWS;
+    return S1GX_NONE;
+}
+
+static void *s1_gfx_find_native(const char *base) {
+    for (size_t i = 0; i < g_icall_count; ++i) {
+        if (g_icalls[i].native_fn && s1_gfx_base_eq(g_icalls[i].name, base)) return g_icalls[i].native_fn;
+    }
+    return NULL;
+}
+
+static uint64_t s1_gfx_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+static void s1_gfx_target_res(int *w, int *h) {
+    int sw = g_gfx.native_w, sh = g_gfx.native_h;
+    if (sw < sh) { int t = sw; sw = sh; sh = t; } /* game activity is landscape-only */
+    *w = ((sw * g_gfx.scale_pct) / 100) & ~1;
+    *h = ((sh * g_gfx.scale_pct) / 100) & ~1;
+}
+
+static int s1_gfx_scaling_active(void) {
+    return g_gfx.configured && g_gfx.scale_pct > 0 && g_gfx.scale_pct < 100 &&
+           g_gfx.native_w > 0 && g_gfx.native_h > 0;
+}
+
+/* Runs on the Unity main thread inside an iCall dispatch (same context as the game calling these). */
+static void s1_gfx_apply_now(int first) {
+    static void *f_set_fps, *f_get_fps, *f_set_vsync, *f_get_vsync, *f_get_q, *f_set_q;
+    static void *f_get_lod, *f_set_lod, *f_get_tex, *f_set_tex, *f_get_w, *f_get_h, *f_set_res;
+    static int resolved = 0;
+    if (!resolved) {
+        resolved = 1;
+        f_set_fps = s1_gfx_find_native("UnityEngine.Application::set_targetFrameRate");
+        f_get_fps = s1_gfx_find_native("UnityEngine.Application::get_targetFrameRate");
+        f_set_vsync = s1_gfx_find_native("UnityEngine.QualitySettings::set_vSyncCount");
+        f_get_vsync = s1_gfx_find_native("UnityEngine.QualitySettings::get_vSyncCount");
+        f_get_q = s1_gfx_find_native("UnityEngine.QualitySettings::GetQualityLevel");
+        f_set_q = s1_gfx_find_native("UnityEngine.QualitySettings::SetQualityLevel");
+        f_get_lod = s1_gfx_find_native("UnityEngine.QualitySettings::get_lodBias");
+        f_set_lod = s1_gfx_find_native("UnityEngine.QualitySettings::set_lodBias");
+        f_get_tex = s1_gfx_find_native("UnityEngine.QualitySettings::get_globalTextureMipmapLimit");
+        f_set_tex = s1_gfx_find_native("UnityEngine.QualitySettings::set_globalTextureMipmapLimit");
+        if (!f_set_tex) {
+            f_get_tex = s1_gfx_find_native("UnityEngine.QualitySettings::get_masterTextureLimit");
+            f_set_tex = s1_gfx_find_native("UnityEngine.QualitySettings::set_masterTextureLimit");
+        }
+        f_get_w = s1_gfx_find_native("UnityEngine.Screen::get_width");
+        f_get_h = s1_gfx_find_native("UnityEngine.Screen::get_height");
+        f_set_res = s1_gfx_find_native("UnityEngine.Screen::SetResolution_Injected");
+        S1_LOG("[gfx] natives: fps=%p/%p vsync=%p q=%p/%p lod=%p/%p tex=%p/%p res=%p",
+               f_set_fps, f_get_fps, f_set_vsync, f_get_q, f_set_q, f_get_lod, f_set_lod,
+               f_get_tex, f_set_tex, f_set_res);
+    }
+
+    /* Quality first: SetQualityLevel() resets vSync / lodBias / texture limit of the new level. */
+    if (g_gfx.quality >= 0 && f_set_q) {
+        int cur = f_get_q ? ((int (*)(void))f_get_q)() : -1;
+        if (cur != g_gfx.quality) {
+            ((void (*)(int32_t, int32_t))f_set_q)(g_gfx.quality, 1);
+            S1_LOG("[gfx] QualityLevel %d -> %d", cur, g_gfx.quality);
+        }
+    }
+    if (g_gfx.fps > 0) {
+        /* Android ignores vSyncCount>0 for pacing but it blocks targetFrameRate: force 0. */
+        if (f_set_vsync && (!f_get_vsync || ((int (*)(void))f_get_vsync)() != 0))
+            ((void (*)(int32_t))f_set_vsync)(0);
+        if (f_set_fps && (!f_get_fps || ((int (*)(void))f_get_fps)() != g_gfx.fps)) {
+            ((void (*)(int32_t))f_set_fps)(g_gfx.fps);
+            S1_LOG("[gfx] targetFrameRate -> %d", g_gfx.fps);
+        }
+    }
+    if (g_gfx.lod_bias > 0.0f && f_set_lod) {
+        float cur = f_get_lod ? ((float (*)(void))f_get_lod)() : -1.0f;
+        if (cur < g_gfx.lod_bias - 0.01f || cur > g_gfx.lod_bias + 0.01f) {
+            ((void (*)(float))f_set_lod)(g_gfx.lod_bias);
+            S1_LOG("[gfx] lodBias %.2f -> %.2f", cur, g_gfx.lod_bias);
+        }
+    }
+    if (g_gfx.tex_limit >= 0 && f_set_tex) {
+        int cur = f_get_tex ? ((int (*)(void))f_get_tex)() : -1;
+        if (cur != g_gfx.tex_limit) {
+            ((void (*)(int32_t))f_set_tex)(g_gfx.tex_limit);
+            S1_LOG("[gfx] textureMipmapLimit %d -> %d", cur, g_gfx.tex_limit);
+        }
+    }
+    /* Render resolution: SetResolution recreates the swapchain, so only on start or on a real
+     * mismatch, and at most a few times (avoids a resize loop if the driver rounds the size). */
+    if (s1_gfx_scaling_active() && f_set_res && f_get_w && f_get_h) {
+        int w, h;
+        s1_gfx_target_res(&w, &h);
+        int cw = ((int (*)(void))f_get_w)(), ch = ((int (*)(void))f_get_h)();
+        int off = (cw > w ? cw - w : w - cw) > 8 || (ch > h ? ch - h : h - ch) > 8;
+        if ((first || off) && g_gfx_res_attempts < 4) {
+            g_gfx_res_attempts++;
+            uint32_t refresh[2] = {0u, 1u}; /* RefreshRate {numerator, denominator}: 0 = current */
+            ((void (*)(int32_t, int32_t, int32_t, void *))f_set_res)(w, h, 1 /* FullScreenWindow */, refresh);
+            S1_LOG("[gfx] SetResolution %dx%d -> %dx%d (%d%% of %dx%d)",
+                   cw, ch, w, h, g_gfx.scale_pct, g_gfx.native_w, g_gfx.native_h);
+        }
+    }
+}
+
+/* Called for every UnityEngine.Time::get_* iCall (Unity main thread). Cheap fast path. */
+static void s1_gfx_tick(void) {
+    static uint32_t calls = 0;
+    static uint64_t first_ms = 0, next_apply_ms = 0, fps_t0 = 0;
+    static int applied_once = 0, fps_f0 = 0;
+    static void *f_frames = NULL;
+    if (t_gfx_in_apply) return;
+    if ((++calls & 31u) != 0 && !g_gfx_force_apply) return;
+
+    uint64_t now = s1_gfx_now_ms();
+    if (!first_ms) {
+        first_ms = now;
+        next_apply_ms = now + 2500; /* let the game load its own settings first */
+        f_frames = s1_gfx_find_native("UnityEngine.Time::get_frameCount");
+    }
+
+    /* Real Unity frame rate for the in-game FPS overlay. */
+    if (f_frames && now - fps_t0 >= 500) {
+        int fc = ((int (*)(void))f_frames)();
+        if (fps_t0 && fc >= fps_f0) {
+            g_gfx_fps_x10 = (int)(((uint64_t)(fc - fps_f0) * 10000u) / (now - fps_t0));
+        }
+        fps_t0 = now;
+        fps_f0 = fc;
+    }
+
+    if (!g_gfx.configured) return;
+    if (!g_gfx_force_apply && now < next_apply_ms) return;
+    g_gfx_force_apply = 0;
+    next_apply_ms = now + 3000;
+
+    t_gfx_in_apply = 1;
+    if (g_icall_depth < 16) {
+        g_icall_depth++;
+        if (sigsetjmp(g_icall_jmp[g_icall_depth - 1], 0) == 0) {
+            s1_gfx_apply_now(!applied_once);
+        } else {
+            S1_LOG("[gfx] managed exception while applying graphics settings (ignored, ex=0x%llx)",
+                   (unsigned long long)g_icall_raised_ex);
+            g_icall_raised_ex = 0;
+        }
+        g_icall_depth--;
+    }
+    applied_once = 1;
+    t_gfx_in_apply = 0;
+}
+
+/* Rewrites the game's own calls. Returns 1 if the iCall was fully handled (no native call). */
+static int s1_gfx_override(uint8_t kind, uint64_t *gpr, float *f32, uint64_t *ret) {
+    if (!g_gfx.configured || t_gfx_in_apply) return 0;
+    switch (kind) {
+        case S1GX_SET_TARGET_FPS:
+            if (g_gfx.fps > 0) gpr[0] = (uint64_t)(uint32_t)g_gfx.fps;
+            break;
+        case S1GX_SET_VSYNC:
+            if (g_gfx.fps > 0) gpr[0] = 0;
+            break;
+        case S1GX_SET_QUALITY:
+            if (g_gfx.quality >= 0) gpr[0] = (uint64_t)(uint32_t)g_gfx.quality;
+            g_gfx_force_apply = 1; /* re-assert per-level values on the next frame */
+            break;
+        case S1GX_SET_LOD_BIAS:
+            if (g_gfx.lod_bias > 0.0f) f32[0] = g_gfx.lod_bias;
+            break;
+        case S1GX_SET_TEX_LIMIT:
+            if (g_gfx.tex_limit >= 0) gpr[0] = (uint64_t)(uint32_t)g_gfx.tex_limit;
+            break;
+        case S1GX_SET_RESOLUTION:
+            if (s1_gfx_scaling_active()) {
+                int w, h;
+                s1_gfx_target_res(&w, &h);
+                gpr[0] = (uint64_t)(uint32_t)w;
+                gpr[1] = (uint64_t)(uint32_t)h;
+            }
+            break;
+        case S1GX_GET_SHADOWS:
+            if (g_gfx.shadows_off) { *ret = 0; return 1; } /* LightShadows.None */
+            break;
+        default:
+            break;
+    }
+    return 0;
+}
+
+void s1_gfx_configure(int fps, int scale_pct, int quality, int lod_bias_x100,
+                      int tex_limit, int shadows_off, int native_w, int native_h) {
+    g_gfx.fps = fps > 0 ? fps : 0;
+    g_gfx.scale_pct = (scale_pct >= 25 && scale_pct <= 100) ? scale_pct : 100;
+    g_gfx.quality = (quality >= 0 && quality <= 3) ? quality : -1;
+    g_gfx.lod_bias = lod_bias_x100 > 0 ? (float)lod_bias_x100 / 100.0f : 0.0f;
+    g_gfx.tex_limit = (tex_limit >= 0 && tex_limit <= 3) ? tex_limit : -1;
+    g_gfx.shadows_off = shadows_off ? 1 : 0;
+    g_gfx.native_w = native_w;
+    g_gfx.native_h = native_h;
+    g_gfx_res_attempts = 0;
+    g_gfx.configured = 1;
+    S1_LOG("[gfx] config fps=%d scale=%d%% quality=%d lodBias=%.2f texLimit=%d shadowsOff=%d panel=%dx%d",
+           g_gfx.fps, g_gfx.scale_pct, g_gfx.quality, g_gfx.lod_bias, g_gfx.tex_limit,
+           g_gfx.shadows_off, native_w, native_h);
+}
+
+int s1_gfx_get_fps_x10(void) { return g_gfx_fps_x10; }
 
 /* Universal Win64 x86-64 -> native ARM64 AAPCS64 / SysV x86-64 scalar iCall invoker.
  * Covers 100% of all 2,917 Schedule I InternalCalls (0 >8B value-type params!).
@@ -590,6 +853,23 @@ int s1_invoke_native_icall(SeCpu *c, size_t idx) {
     uint64_t ires = 0;
     float f32res = 0.0f;
     double f64res = 0.0;
+
+    /* Graphics & performance settings from the launcher (FPS cap, render scale, quality, ...). */
+    if (__builtin_expect(ic->gfx != S1GX_NONE, 0)) {
+        if (ic->gfx == S1GX_TICK) {
+            s1_gfx_tick();
+        } else {
+            uint64_t handled_ret = 0;
+            if (s1_gfx_override(ic->gfx, gpr, f32, &handled_ret)) {
+                c->r[0] = handled_ret;
+                uint64_t ra = se_load(c, c->r[4], 8);
+                if (c->error) return c->error;
+                c->r[4] += 8;
+                c->rip = ra;
+                return SE_OK;
+            }
+        }
+    }
 
     /* Windows DXBC ComputeShaders (e.g. WetMaskShader.compute) have 0 Vulkan kernels on Android.
      * Short-circuit kernel-indexed ComputeShader calls cleanly so Unity does not throw 5x/frame SEH exceptions! */
@@ -1285,6 +1565,22 @@ Java_com_schedule1_recomp_Schedule1Bridge_nativeConfigure(
     s1_set_paths(dll, data);
     if (dll) (*env)->ReleaseStringUTFChars(env, j_dll, dll);
     if (data) (*env)->ReleaseStringUTFChars(env, j_data, data);
+}
+
+JNIEXPORT void JNICALL
+Java_com_schedule1_recomp_Schedule1Bridge_nativeConfigureGraphics(
+    JNIEnv *env, jclass cls, jint fps, jint scalePct, jint quality, jint lodBiasX100,
+    jint texLimit, jboolean shadowsOff, jint nativeW, jint nativeH) {
+    (void)env;
+    (void)cls;
+    s1_gfx_configure(fps, scalePct, quality, lodBiasX100, texLimit, shadowsOff ? 1 : 0, nativeW, nativeH);
+}
+
+JNIEXPORT jfloat JNICALL
+Java_com_schedule1_recomp_Schedule1Bridge_nativeGetFps(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return (jfloat)s1_gfx_get_fps_x10() / 10.0f;
 }
 
 JNIEXPORT void JNICALL

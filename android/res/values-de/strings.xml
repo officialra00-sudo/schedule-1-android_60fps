@@ -103,4 +103,65 @@
     <string name="msg_log_copied">Diagnose-Log in die Zwischenablage kopiert.</string>
     <string name="msg_log_exported">Diagnose-Log erfolgreich exportiert.</string>
     <string name="err_log_export_failed">Log-Export fehlgeschlagen: %1$s</string>
+    <string name="gfx_section_title">Grafik &amp; Leistung</string>
+    <string name="gfx_label_profile">Profil</string>
+    <string name="gfx_label_fps">FPS-Limit</string>
+    <string name="gfx_label_scale">Render-Auflösung</string>
+    <string name="gfx_label_quality">Grafikqualität</string>
+    <string name="gfx_label_lod">Detaildistanz (LOD)</string>
+    <string name="gfx_label_textures">Texturqualität</string>
+    <string name="gfx_label_shadows">Schatten (aus = viel weniger GPU-Last)</string>
+    <string name="gfx_label_overlay">FPS-Anzeige im Spiel</string>
+    <string name="gfx_device_legion">Lenovo Legion Tab Gen 5 (3K, Adreno 840)</string>
+    <string name="gfx_info_device">Gerät: %1$s · max. %2$d Hz</string>
+    <string name="gfx_info_auto">Auto verwendet: %1$s</string>
+    <string name="gfx_info_render">Rendering: %1$d×%2$d von %3$d×%4$d Panel</string>
+    <string name="gfx_note">Wird beim Spielstart angewendet und überschreibt das Grafikmenü im Spiel. Das Display wechselt auf eine Bildwiederholrate, die ein Vielfaches des FPS-Limits ist (z. B. 60 FPS → 120 Hz), für gleichmässige Bildausgabe.</string>
+    <string-array name="gfx_profile_labels">
+        <item>Auto (Gerät erkennen)</item>
+        <item>Legion Tab Gen 5 (60 FPS, scharf)</item>
+        <item>Ausgewogen</item>
+        <item>Leistung (90 FPS)</item>
+        <item>Qualität</item>
+        <item>Akku sparen (30 FPS)</item>
+        <item>Benutzerdefiniert</item>
+    </string-array>
+    <string-array name="gfx_fps_labels">
+        <item>Spiel-Standard</item>
+        <item>30 FPS</item>
+        <item>45 FPS</item>
+        <item>60 FPS</item>
+        <item>90 FPS</item>
+        <item>120 FPS</item>
+        <item>Max. (Display-Bildrate)</item>
+    </string-array>
+    <string-array name="gfx_scale_labels">
+        <item>100 % (nativ)</item>
+        <item>85 %</item>
+        <item>75 %</item>
+        <item>67 %</item>
+        <item>60 %</item>
+        <item>50 %</item>
+    </string-array>
+    <string-array name="gfx_quality_labels">
+        <item>Spiel-Standard</item>
+        <item>Niedrig</item>
+        <item>Mittel</item>
+        <item>Hoch</item>
+        <item>Ultra</item>
+    </string-array>
+    <string-array name="gfx_lod_labels">
+        <item>Spiel-Standard</item>
+        <item>Sehr kurz (0.5)</item>
+        <item>Kurz (0.75)</item>
+        <item>Normal (1.0)</item>
+        <item>Weit (1.5)</item>
+        <item>Sehr weit (2.0)</item>
+    </string-array>
+    <string-array name="gfx_tex_labels">
+        <item>Spiel-Standard</item>
+        <item>Voll</item>
+        <item>Halb</item>
+        <item>Viertel</item>
+    </string-array>
 </resources>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 13+ game modes (Game Dashboard / vendor game launchers such as Legion Space).
+     The launcher's "Auto" graphics profile follows the selected mode (battery / performance).
+     Downscaling and FPS override stay off: the port scales and caps itself (GraphicsSettings). -->
+<game-mode-config xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsBatteryGameMode="true"
+    android:supportsPerformanceGameMode="true"
+    android:allowGameDownscaling="false"
+    android:allowGameFpsOverride="false" />
