@@ -28,6 +28,7 @@ void s1_disp_cache_put(uint64_t addr, S1LiftedFn fn) {
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <math.h>
+#include <stddef.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,7 +67,13 @@ typedef struct {
 } S1Lock;
 
 static __thread pthread_mutex_t *g_held_locks[64];
-static __thread int g_held_lock_n = 0;
+/* Per-thread state touched on every engine -> game call. One struct = one TLS lookup. */
+static __thread struct {
+    int held_lock_n;
+    int stack_slot_p1; /* cached guest stack slot + 1 (0 = none yet) */
+    int call_depth;
+} t_call;
+#define g_held_lock_n (t_call.held_lock_n)
 
 typedef struct {
     int used;
@@ -898,7 +905,10 @@ static int handle_import(S1Runtime *rt, SeCpu *c, size_t idx) {
             size_t aligned = ((sz ? sz : 65536) + 65535u) & ~65535u;
             void *p = NULL;
             if (posix_memalign(&p, 65536, aligned) == 0 && p) {
-                memset(p, 0, aligned);
+                /* Zero lazily: dropping the (private anonymous, page-aligned) pages makes the kernel
+                 * supply zero pages on first touch. A memset would commit every reserved page at once,
+                 * which costs RAM the game never uses. */
+                if (madvise(p, aligned, MADV_DONTNEED) != 0) memset(p, 0, aligned);
                 ret = s1_guest_register_host(rt, p, aligned, 1);
             } else {
                 ret = 0;
@@ -3504,6 +3514,10 @@ static int s1_dispatch_fast(SeCpu *c, uint64_t target) {
     if (rt && target >= rt->image_base && target < rt->image_base + rt->image_size) {
         int jrc = s1_jit_call(c, target);
         if (jrc != -999) return jrc;
+    } else if (target >= S1_ICALL_THUNK_BASE && target < S1_ICALL_THUNK_BASE + UINT64_C(16384) * 16 &&
+               (target & 15u) == 0) {
+        /* Game -> engine call: by far the most common non-JIT target. */
+        return s1_invoke_native_icall(c, (size_t)((target - S1_ICALL_THUNK_BASE) / 16));
     }
     return s1_dispatch_untranslated(c, target);
 #else
@@ -3575,9 +3589,6 @@ static void free_stack_slot(S1Runtime *rt, int slot) {
     pthread_mutex_unlock(&rt->lock);
 }
 
-static __thread int g_tls_stack_slot = -1;
-static __thread int g_tls_call_depth = 0;
-
 int s1_call_win64_6(
     S1Runtime *rt,
     uint64_t guest_fn,
@@ -3592,20 +3603,24 @@ int s1_call_win64_6(
 ) {
     int slot;
     int cached_slot = 0;
-    if (g_tls_call_depth == 0) {
-        if (g_tls_stack_slot < 0) g_tls_stack_slot = alloc_stack_slot(rt);
-        slot = g_tls_stack_slot;
+    if (t_call.call_depth == 0) {
+        if (t_call.stack_slot_p1 <= 0) t_call.stack_slot_p1 = alloc_stack_slot(rt) + 1;
+        slot = t_call.stack_slot_p1 - 1;
         cached_slot = 1;
     } else {
         slot = alloc_stack_slot(rt);
     }
-    g_tls_call_depth++;
+    t_call.call_depth++;
     uint64_t slot_top = (slot >= 0)
         ? (rt->stack_addr + (uint64_t)(slot + 1) * S1_STACK_SLOT_SIZE)
         : (rt->stack_addr + rt->stack_size);
 
+    /* return_predictions[] (6 KB, 90% of SeCpu) is a stack that is only read below
+     * return_prediction_depth, so clearing the fields around it is enough. */
     SeCpu c;
-    memset(&c, 0, sizeof(c));
+    memset(&c, 0, offsetof(SeCpu, return_predictions));
+    memset((uint8_t *)&c + offsetof(SeCpu, return_prediction_depth), 0,
+           sizeof(c) - offsetof(SeCpu, return_prediction_depth));
     c.flags = 0x202;
     c.defined_flags = ARITH;
     c.mxcsr = 0x1f80;
@@ -3658,7 +3673,7 @@ int s1_call_win64_6(
                         (unsigned long long)c.r[0], (unsigned long long)c.steps);
         }
     }
-    g_tls_call_depth--;
+    t_call.call_depth--;
     if (!cached_slot) free_stack_slot(rt, slot);
     if (out_rax) *out_rax = c.r[0];
     if (out_steps) *out_steps = c.steps;

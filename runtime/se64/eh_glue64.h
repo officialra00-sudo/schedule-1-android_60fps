@@ -61,7 +61,7 @@
 #include "raise_exception64.h"
 #include "rtlunwindex64.h"
 #include "unhandled_exit64.h"
-#include <setjmp.h>
+#include "fastjmp64.h"
 #include <stdlib.h>
 
 typedef struct {
@@ -85,7 +85,7 @@ typedef struct {
  * the outer dispatch for this CPU establishes a boundary; after transfer it
  * resumes real lifted labels until that original entry's return is reached. */
 typedef struct SeEhBoundary64 {
-    jmp_buf jump;SeCpu*cpu;unsigned depth;struct SeEhBoundary64*previous;
+    se_jmp_buf64 jump;SeCpu*cpu;unsigned depth;struct SeEhBoundary64*previous;
 } SeEhBoundary64;
 static __thread SeEhBoundary64*se_eh_boundary64;
 /* Keep the setjmp frame off the ordinary nested dispatch path. GCC cannot
@@ -98,7 +98,7 @@ static inline int se_eh_dispatch_boundary64(SeCpu*c,uint64_t target,
     SeEhBoundary64 b={.cpu=c,.depth=c->call_depth,.previous=se_eh_boundary64};
     se_eh_boundary64=&b;
     int rc;
-    if(setjmp(b.jump)){
+    if(se_setjmp64(b.jump)){
         c->call_depth=b.depth;
         do{rc=inner(c,c->rip);}while(!rc&&!c->error&&c->rip!=resume);
     }else rc=inner(c,target);
@@ -111,7 +111,7 @@ static inline __attribute__((always_inline)) int se_eh_dispatch_enter64(
     return se_eh_dispatch_boundary64(c,target,inner);
 }
 typedef struct SeEhCatch64 {
-    jmp_buf jump;SeCpu*cpu;SeEhState64*eh;struct SeEhCatch64*previous;
+    se_jmp_buf64 jump;SeCpu*cpu;SeEhState64*eh;struct SeEhCatch64*previous;
     uint64_t object,info,base;unsigned depth;SeContext64 rethrow_at;
     SeCxxCatchFrame64 link;
     SeEhBoundary64*boundary_at_entry;
@@ -120,7 +120,7 @@ typedef struct SeEhCatch64 {
 } SeEhCatch64;
 static __thread SeEhCatch64*se_eh_catch64;
 typedef struct SeEhCleanup64 {
-    jmp_buf jump;SeCpu*cpu;struct SeEhCleanup64*previous;
+    se_jmp_buf64 jump;SeCpu*cpu;struct SeEhCleanup64*previous;
     SeEhCatch64*catch_at_entry;
     SeCxxCleanupFrame64 link;
     SeEhBoundary64*boundary_at_entry;
@@ -141,12 +141,12 @@ static inline int se_eh_transfer64(SeCpu*c){
      * pre-existing catch. A catch entered inside that cleanup stays first. */
     if(se_eh_cleanup64&&se_eh_cleanup64->cpu==c&&
        se_eh_cleanup64->catch_at_entry==se_eh_catch64)
-        longjmp(se_eh_cleanup64->jump,
+        se_longjmp64(se_eh_cleanup64->jump,
             se_eh_destination64.frame<se_eh_cleanup64->link.return_rsp?2:3);
 
     if(se_eh_catch64&&se_eh_catch64->cpu==c)
-        longjmp(se_eh_catch64->jump,se_eh_inside_catch64(se_eh_catch64,&se_eh_destination64)?2:3);
-    if(se_eh_boundary64&&se_eh_boundary64->cpu==c)longjmp(se_eh_boundary64->jump,1);
+        se_longjmp64(se_eh_catch64->jump,se_eh_inside_catch64(se_eh_catch64,&se_eh_destination64)?2:3);
+    if(se_eh_boundary64&&se_eh_boundary64->cpu==c)se_longjmp64(se_eh_boundary64->jump,1);
     return SE_OK; /* direct contract callers inspect the transferred context */
 }
 static __thread unsigned se_eh_filter_depth64;
@@ -318,7 +318,7 @@ static inline int se_eh_run_catch64(SeCpu*c,SeEhState64*eh,const SeCxxAction64*a
     active->saved=*c;active->link=se_eh_catch_link64(a);active->boundary_at_entry=se_eh_boundary64;
     se_eh_catch64=active;--se_eh_unwind_depth64;
     int rc;
-    int jumping=setjmp(active->jump);
+    int jumping=se_setjmp64(active->jump);
     if(jumping)se_eh_boundary64=active->boundary_at_entry;
     switch(jumping){
     case 1: rc=SE_OK;
@@ -352,7 +352,7 @@ static inline int se_eh_cleanup_call64(SeCpu*c,uint64_t target,uint64_t first,
     if(parent){active->link.parent=*parent;active->link.can_escape=1;}
     se_eh_cleanup64=active;++se_eh_cleanup_depth64;
     int rc;
-    int jumping=setjmp(active->jump);
+    int jumping=se_setjmp64(active->jump);
     if(jumping)se_eh_boundary64=active->boundary_at_entry;
     switch(jumping){
     case 3:
@@ -592,7 +592,7 @@ static inline int se_eh_cxx_rethrow64(SeCpu*c,SeEhState64*eh){
     }
     if(se_eh_throw_context64(c,&a->rethrow_at))return c->error;
     se_return_prediction_clear64(c);
-    longjmp(a->jump,1);
+    se_longjmp64(a->jump,1);
 }
 static inline int se_eh_cxx_rethrow_record64(SeCpu*c,SeEhState64*eh,uint64_t record){
     int is_rethrow=0;if(se_eh_is_rethrow_record64(c,record,&is_rethrow))return c->error;

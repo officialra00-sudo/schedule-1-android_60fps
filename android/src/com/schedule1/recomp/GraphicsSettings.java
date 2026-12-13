@@ -1,6 +1,7 @@
 package com.schedule1.recomp;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.GameManager;
 import android.content.Context;
 import android.content.Intent;
@@ -120,6 +121,19 @@ final class GraphicsSettings {
         return new int[] {w, h};
     }
 
+    /** 16 GB class devices report ~15 GB, 12 GB devices ~11.5 GB. Unknown counts as too little. */
+    static boolean hasRamForFullTextures(Context ctx) {
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            return mi.totalMem >= 14L * 1024 * 1024 * 1024;
+        } catch (Throwable t) {
+            Log.w(TAG, "hasRamForFullTextures failed: " + t);
+            return false;
+        }
+    }
+
     static float maxRefreshRate(Context ctx) {
         float best = 60f;
         try {
@@ -178,8 +192,10 @@ final class GraphicsSettings {
             case PROFILE_LEGION:
                 /* Locked 60 FPS on a 120 Hz mode (even frame pacing, low touch latency),
                  * ~2036x1274 render target: still sharp at 408 ppi, ~55% fewer pixels than 3K.
-                 * High quality, full-res textures (12/16 GB RAM), shadows on. */
-                set(c, 60, 67, 2, 0, 0, true);
+                 * High quality, shadows on. Full-res textures only with 16 GB RAM: on the 12 GB model
+                 * the game then needs ~10 GB (5.5 GB of it GPU memory), so kswapd keeps a big core busy
+                 * and the frame rate collapses to 11-33 FPS. */
+                set(c, 60, 67, 2, 0, hasRamForFullTextures(ctx) ? 0 : 1, true);
                 break;
             case PROFILE_PERF:
                 set(c, 90, 67, 1, 0, -1, true);

@@ -7,7 +7,7 @@
  */
 #include "s1_runtime.h"
 #include <pthread.h>
-#include <setjmp.h>
+#include "fastjmp64.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,7 +52,9 @@ typedef struct {
     char name[192];
     void *native_fn;
     char sig[32];
-    uint8_t gfx; /* S1GX_* graphics/performance override hook kind */
+    uint8_t gfx;  /* S1GX_* graphics/performance override hook kind */
+    uint8_t hook; /* S1IC_* call that needs extra work before it reaches libunity.so */
+    uint8_t res;  /* S1IR_* returned pointer that must be registered as guest memory */
 } S1NativeICall;
 
 static pthread_mutex_t g_init_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -62,8 +64,19 @@ static char g_data_dir[1024] = "";
 static S1NativeICall g_icalls[S1_MAX_NATIVE_ICALLS];
 static size_t g_icall_count = 0;
 
-static __thread const char *t_last_il2cpp_sym = NULL;
-static __thread const char *t_last_icall_name = NULL;
+/* Per-thread bridge state; kept in one struct so a call needs one TLS lookup. */
+static __thread struct {
+    const char *last_il2cpp_sym;
+    const char *last_icall_name;
+    uint64_t icall_raised_ex;
+    int icall_depth;
+    se_jmp_buf64 icall_jmp[16];
+} t_bridge;
+#define t_last_il2cpp_sym (t_bridge.last_il2cpp_sym)
+#define t_last_icall_name (t_bridge.last_icall_name)
+#define g_icall_raised_ex (t_bridge.icall_raised_ex)
+#define g_icall_depth     (t_bridge.icall_depth)
+#define g_icall_jmp       (t_bridge.icall_jmp)
 
 #ifdef __ANDROID__
 /* Async-signal-safe native crash logger for :game process.
@@ -511,6 +524,32 @@ static uint64_t s1_get_streaming_assets_path(void) {
 
 static uint8_t s1_gfx_classify_icall(const char *name);
 
+/* iCall names never change after registration, so the name checks run once here and not per call. */
+enum { S1IC_NONE = 0, S1IC_COMPUTE_SKIP, S1IC_INPUT_READY, S1IC_INPUT_IOCTL };
+enum { S1IR_NONE = 0, S1IR_LIVENESS, S1IR_MALLOC, S1IR_BUFFER };
+
+static uint8_t s1_icall_classify_hook(const char *name) {
+    /* Windows DXBC ComputeShaders (e.g. WetMaskShader.compute) have 0 Vulkan kernels on Android.
+     * Short-circuit kernel-indexed ComputeShader calls cleanly so Unity does not throw 5x/frame SEH exceptions! */
+    if (!strncmp(name, "UnityEngine.ComputeShader::", 27)) {
+        const char *m = name + 27;
+        if (!strcmp(m, "Dispatch") || !strcmp(m, "SetTexture") ||
+            !strcmp(m, "Internal_SetBuffer") || !strcmp(m, "SetConstantComputeBuffer")) return S1IC_COMPUTE_SKIP;
+    }
+    /* Track when Unity.InputSystem registers its device-discovered callback & handle virtual XInput IOCTL */
+    if (!strcmp(name, "UnityEngineInternal.Input.NativeInputSystem::set_hasDeviceDiscoveredCallback")) return S1IC_INPUT_READY;
+    if (!strcmp(name, "UnityEngineInternal.Input.NativeInputSystem::IOCTL")) return S1IC_INPUT_IOCTL;
+    return S1IC_NONE;
+}
+
+static uint8_t s1_icall_classify_result(const char *name) {
+    if (!strcmp(name, "__liveness_reallocate")) return S1IR_LIVENESS;
+    if (strstr(name, "::Malloc") || strstr(name, "::AllocateBuffer")) return S1IR_MALLOC;
+    if (strstr(name, "ImageData") || strstr(name, "VertexData") ||
+        strstr(name, "IndexData") || strstr(name, "LockBuffer")) return S1IR_BUFFER;
+    return S1IR_NONE;
+}
+
 static uint64_t register_native_icall_sig(const char *name, void *native_fn, const char *override_sig) {
     if (name && !strcmp(name, "UnityEngine.Application::get_streamingAssetsPath")) {
         native_fn = (void *)(uintptr_t)s1_get_streaming_assets_path;
@@ -532,6 +571,8 @@ static uint64_t register_native_icall_sig(const char *name, void *native_fn, con
     snprintf(g_icalls[idx].name, sizeof(g_icalls[idx].name), "%s", name);
     g_icalls[idx].native_fn = native_fn;
     g_icalls[idx].gfx = s1_gfx_classify_icall(name);
+    g_icalls[idx].hook = s1_icall_classify_hook(g_icalls[idx].name);
+    g_icalls[idx].res = s1_icall_classify_result(g_icalls[idx].name);
     snprintf(g_icalls[idx].sig, sizeof(g_icalls[idx].sig), "%s", override_sig ? override_sig : lookup_icall_sig(name));
     pthread_mutex_unlock(&g_init_lock);
     return S1_ICALL_THUNK_BASE + (uint64_t)idx * 16;
@@ -542,10 +583,8 @@ static uint64_t register_native_icall(const char *name, void *native_fn) {
 }
 
 /* Thread-local native iCall exception bridge so [[noreturn]] il2cpp_raise_exception()
- * called from libunity.so unwinds cleanly back into the active Win64 guest stack! */
-static __thread sigjmp_buf g_icall_jmp[16];
-static __thread int g_icall_depth = 0;
-static __thread uint64_t g_icall_raised_ex = 0;
+ * called from libunity.so unwinds cleanly back into the active Win64 guest stack!
+ * (g_icall_jmp / g_icall_depth / g_icall_raised_ex in t_bridge) */
 
 /* ===== Graphics & performance overrides (launcher "Graphics & Performance") =====
  * Values come from the launcher via JNI (nativeConfigureGraphics). They are enforced at the
@@ -736,7 +775,7 @@ static void s1_gfx_tick(void) {
     t_gfx_in_apply = 1;
     if (g_icall_depth < 16) {
         g_icall_depth++;
-        if (sigsetjmp(g_icall_jmp[g_icall_depth - 1], 0) == 0) {
+        if (se_setjmp64(g_icall_jmp[g_icall_depth - 1]) == 0) {
             s1_gfx_apply_now(!applied_once);
         } else {
             S1_LOG("[gfx] managed exception while applying graphics settings (ignored, ex=0x%llx)",
@@ -871,29 +910,20 @@ int s1_invoke_native_icall(SeCpu *c, size_t idx) {
         }
     }
 
-    /* Windows DXBC ComputeShaders (e.g. WetMaskShader.compute) have 0 Vulkan kernels on Android.
-     * Short-circuit kernel-indexed ComputeShader calls cleanly so Unity does not throw 5x/frame SEH exceptions! */
-    if (ic->name[0] == 'U' && strncmp(ic->name, "UnityEngine.ComputeShader::", 27) == 0) {
-        const char *m = ic->name + 27;
-        if (!strcmp(m, "Dispatch") || !strcmp(m, "SetTexture") ||
-            !strcmp(m, "Internal_SetBuffer") || !strcmp(m, "SetConstantComputeBuffer")) {
+    if (__builtin_expect(ic->hook != S1IC_NONE, 0)) {
+        if (ic->hook == S1IC_COMPUTE_SKIP) {
             c->r[0] = 0;
             uint64_t ra = se_load(c, c->r[4], 8);
             c->r[4] += 8;
             c->rip = ra;
             return SE_OK;
         }
-    }
-
-    /* Track when Unity.InputSystem registers its device-discovered callback & handle virtual XInput IOCTL */
-    if (ic->name[0] == 'U' && strncmp(ic->name, "UnityEngineInternal.Input.NativeInputSystem::", 45) == 0) {
-        const char *m = ic->name + 45;
-        if (!strcmp(m, "set_hasDeviceDiscoveredCallback") && gpr[0] != 0) {
+        if (ic->hook == S1IC_INPUT_READY && gpr[0] != 0) {
             g_gp_main_thread = pthread_self();
             g_gp_has_main_thread = 1;
             g_gp_input_sys_ready = 1;
             S1_LOG("[gamepad] NativeInputSystem ready (hasDeviceDiscoveredCallback=1)");
-        } else if (!strcmp(m, "IOCTL") && g_gp_discovered && (int)gpr[0] == g_gp_device_id) {
+        } else if (ic->hook == S1IC_INPUT_IOCTL && g_gp_discovered && (int)gpr[0] == g_gp_device_id) {
             uint32_t code = (uint32_t)gpr[1];
             uint8_t *buf = (uint8_t *)(uintptr_t)gpr[2];
             int sz = (int)gpr[3];
@@ -935,7 +965,7 @@ int s1_invoke_native_icall(SeCpu *c, size_t idx) {
     int has_jmp = (g_icall_depth < 16);
     if (has_jmp) {
         g_icall_depth++;
-        if (sigsetjmp(g_icall_jmp[g_icall_depth - 1], 0) != 0) {
+        if (se_setjmp64(g_icall_jmp[g_icall_depth - 1]) != 0) {
             jumped = 1;
         }
     }
@@ -1070,19 +1100,18 @@ int s1_invoke_native_icall(SeCpu *c, size_t idx) {
             uint64_t ua = ires & UINT64_C(0x00ffffffffffffff);
             if (ua < UINT64_C(0x200000000) || ua >= UINT64_C(0x7ef000000000)) {
                 S1Runtime *rt = (S1Runtime *)c->platform_context;
-                if (!strcmp(ic->name, "__liveness_reallocate")) {
+                if (ic->res == S1IR_LIVENESS) {
                     size_t sz = (size_t)gpr[1];
                     if (sz > 0) {
                         s1_guest_register_host(rt, (void *)(uintptr_t)ires, sz, 1);
                         s1_runtime_sync_cpu(rt, c);
                     }
-                } else if (strstr(ic->name, "::Malloc") || strstr(ic->name, "::AllocateBuffer")) {
+                } else if (ic->res == S1IR_MALLOC) {
                     size_t sz = (size_t)gpr[0];
                     if (sz == 0) sz = 4096;
                     s1_guest_register_host(rt, (void *)(uintptr_t)ires, sz, 1);
                     s1_runtime_sync_cpu(rt, c);
-                } else if (strstr(ic->name, "ImageData") || strstr(ic->name, "VertexData") ||
-                           strstr(ic->name, "IndexData") || strstr(ic->name, "LockBuffer")) {
+                } else if (ic->res == S1IR_BUFFER) {
                     s1_guest_register_host(rt, (void *)(uintptr_t)ires, 65536, 1);
                     s1_runtime_sync_cpu(rt, c);
                 }
@@ -1143,6 +1172,54 @@ static S1Runtime *ensure_runtime(void) {
     }
     pthread_mutex_unlock(&g_init_lock);
     return g_rt;
+}
+
+/* Log a failed guest call (deduplicated) and return the value the engine gets instead. */
+static __attribute__((noinline, cold)) uint64_t s1_il2cpp_call_failed(
+    S1Runtime *rt, const char *sym, uint64_t guest_fn, uint64_t a0, int rc, uint64_t steps, uint64_t rax) {
+    static uint64_t seen_fn[128], seen_un[128];
+    static int seen_rc[128];
+    static uint32_t seen_cnt[128];
+    static int seen_n = 0;
+    uint64_t un_rip = s1_runtime_last_untranslated_rip(rt);
+    int idx = -1;
+    for (int i = 0; i < seen_n; ++i) {
+        if (seen_fn[i] == guest_fn && seen_rc[i] == rc && seen_un[i] == un_rip) { idx = i; break; }
+    }
+    uint32_t cnt = 1;
+    if (idx >= 0) {
+        cnt = ++seen_cnt[idx];
+    } else if (seen_n < 128) {
+        idx = seen_n++;
+        seen_fn[idx] = guest_fn;
+        seen_rc[idx] = rc;
+        seen_un[idx] = un_rip;
+        seen_cnt[idx] = 1;
+    }
+    if (cnt <= 2 || cnt == 100 || cnt == 1000 || cnt == 10000) {
+        const char *mname = "";
+        if (!strcmp(sym, "il2cpp_runtime_invoke") && a0 >= UINT64_C(0x10000)) {
+            extern uint64_t il2cpp_method_get_name(uint64_t);
+            uint64_t nm_ptr = il2cpp_method_get_name(a0);
+            if (nm_ptr >= UINT64_C(0x10000)) mname = (const char *)(uintptr_t)nm_ptr;
+        }
+        S1_LOG("il2cpp call %s (0x%llx, m='%s') stopped rc=%d untranslated=0x%llx import='%s' steps=%llu (hits=%u)",
+               sym, (unsigned long long)guest_fn, mname, rc,
+               (unsigned long long)un_rip,
+               s1_runtime_last_unimplemented_import(rt),
+               (unsigned long long)steps, cnt);
+    }
+    if (!strcmp(sym, "il2cpp_object_new") || !strncmp(sym, "il2cpp_array_new", 16) ||
+        !strncmp(sym, "il2cpp_string_new", 17) || !strncmp(sym, "il2cpp_gchandle_", 16)) {
+        rax = 0;
+    }
+    return rax;
+}
+
+static int s1_trace_il2cpp(void) {
+    static int trace_init = -1;
+    if (trace_init < 0) trace_init = getenv("S1_TRACE_IL2CPP") ? 1 : 0;
+    return trace_init;
 }
 
 uint64_t s1_il2cpp_trampoline(
@@ -1207,8 +1284,7 @@ uint64_t s1_il2cpp_trampoline(
         return 0;
     }
 
-    static int trace_init = -1;
-    if (trace_init < 0) trace_init = getenv("S1_TRACE_IL2CPP") ? 1 : 0;
+    const int trace_init = s1_trace_il2cpp();
     if (trace_init && strcmp(sym, "il2cpp_add_internal_call") != 0) {
         S1_LOG("CALL %s(a0=0x%llx, a1=0x%llx, a2=0x%llx, a3=0x%llx)",
                sym, (unsigned long long)a0, (unsigned long long)a1,
@@ -1314,7 +1390,7 @@ uint64_t s1_il2cpp_trampoline(
      * guest x86-64 stack inside s1_invoke_native_icall() so libunity.so never continues past it! */
     if (!strcmp(sym, "il2cpp_raise_exception") && g_icall_depth > 0) {
         g_icall_raised_ex = a0;
-        siglongjmp(g_icall_jmp[g_icall_depth - 1], 1);
+        se_longjmp64(g_icall_jmp[g_icall_depth - 1], 1);
     }
 
     /* Native stack trace takes 5 output pointer args; return empty trace cleanly without SE_MEMORY. */
@@ -1433,42 +1509,7 @@ uint64_t s1_il2cpp_trampoline(
     uint64_t rax = 0, steps = 0;
     int rc = s1_call_win64_6(rt, guest_fn, a0, a1, a2, a3, a4, a5, &rax, &steps);
     if (rc != SE_OK) {
-        static uint64_t seen_fn[128], seen_un[128];
-        static int seen_rc[128];
-        static uint32_t seen_cnt[128];
-        static int seen_n = 0;
-        uint64_t un_rip = s1_runtime_last_untranslated_rip(rt);
-        int idx = -1;
-        for (int i = 0; i < seen_n; ++i) {
-            if (seen_fn[i] == guest_fn && seen_rc[i] == rc && seen_un[i] == un_rip) { idx = i; break; }
-        }
-        uint32_t cnt = 1;
-        if (idx >= 0) {
-            cnt = ++seen_cnt[idx];
-        } else if (seen_n < 128) {
-            idx = seen_n++;
-            seen_fn[idx] = guest_fn;
-            seen_rc[idx] = rc;
-            seen_un[idx] = un_rip;
-            seen_cnt[idx] = 1;
-        }
-        if (cnt <= 2 || cnt == 100 || cnt == 1000 || cnt == 10000) {
-            const char *mname = "";
-            if (!strcmp(sym, "il2cpp_runtime_invoke") && a0 >= UINT64_C(0x10000)) {
-                extern uint64_t il2cpp_method_get_name(uint64_t);
-                uint64_t nm_ptr = il2cpp_method_get_name(a0);
-                if (nm_ptr >= UINT64_C(0x10000)) mname = (const char *)(uintptr_t)nm_ptr;
-            }
-            S1_LOG("il2cpp call %s (0x%llx, m='%s') stopped rc=%d untranslated=0x%llx import='%s' steps=%llu (hits=%u)",
-                   sym, (unsigned long long)guest_fn, mname, rc,
-                   (unsigned long long)un_rip,
-                   s1_runtime_last_unimplemented_import(rt),
-                   (unsigned long long)steps, cnt);
-        }
-        if (!strcmp(sym, "il2cpp_object_new") || !strncmp(sym, "il2cpp_array_new", 16) ||
-            !strncmp(sym, "il2cpp_string_new", 17) || !strncmp(sym, "il2cpp_gchandle_", 16)) {
-            rax = 0;
-        }
+        rax = s1_il2cpp_call_failed(rt, sym, guest_fn, a0, rc, steps, rax);
     } else if (!strcmp(sym, "il2cpp_init")) {
         /* Immediately disable automatic BoehmGC stop-the-world collections so GC_mark_from() never
          * scans native ARM64 pointers and hits SE_MEMORY; BoehmGC simply expands via VirtualAlloc. */
@@ -1521,9 +1562,58 @@ uint64_t s1_il2cpp_trampoline(
 void s1_noop_icall_void1(uint64_t a) { (void)a; }
 
 /* Dynamic PE export lookup cache for Clean-Room Lazy JIT mode (ZERO hardcoded RVAs). */
-typedef struct { const char *sym; uint64_t va; } S1ExpCacheSlot;
+typedef struct { const char *sym; uint64_t va; uint8_t kind; } S1ExpCacheSlot;
 #define S1_EXP_CACHE_SIZE 512u
 static S1ExpCacheSlot g_exp_cache[S1_EXP_CACHE_SIZE];
+static pthread_mutex_t g_exp_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Every export name is a fixed string literal, so what s1_il2cpp_trampoline() would do with it is
+ * decided once, when the export is first used. Unity calls these thousands of times per frame and
+ * the ~60 strcmp() calls of the full trampoline cost more than most of the calls themselves. */
+enum {
+    S1EK_FULL = 0,    /* needs the full trampoline */
+    S1EK_PLAIN,       /* call the guest function and return its result */
+    S1EK_METHOD_NAME, /* PLAIN, but never return NULL */
+    S1EK_ITER,        /* PLAIN, a1 = host iterator */
+    S1EK_INVOKE_CONV, /* PLAIN, a1..a3 = host this/args/exception slots */
+    S1EK_WBARRIER     /* plain pointer store */
+};
+
+static uint8_t s1_exp_classify(const char *sym) {
+    /* Names with special handling in s1_il2cpp_trampoline() beyond the synthetic-argument and
+     * NULL-argument checks (those are covered by the a0 test in s1_il2cpp_trampoline_dyn()). */
+    static const char *const k_full[] = {
+        "il2cpp_add_internal_call", "il2cpp_array_length", "il2cpp_class_from_name",
+        "il2cpp_class_get_field_from_name", "il2cpp_class_get_method_from_name",
+        "il2cpp_class_get_nested_types", "il2cpp_class_get_property_from_name",
+        "il2cpp_debugger_set_agent_options", "il2cpp_domain_assembly_open",
+        "il2cpp_field_get_value", "il2cpp_field_set_value", "il2cpp_field_static_get_value",
+        "il2cpp_field_static_set_value", "il2cpp_format_exception", "il2cpp_format_stack_trace",
+        "il2cpp_gc_collect", "il2cpp_gc_collect_a_little", "il2cpp_gc_enable",
+        "il2cpp_gc_start_incremental_collection", "il2cpp_init", "il2cpp_native_stack_trace",
+        "il2cpp_object_get_class", "il2cpp_override_stack_backtrace", "il2cpp_raise_exception",
+        "il2cpp_raise_managed_exception", "il2cpp_register_debugger_agent_transport",
+        "il2cpp_register_log_callback", "il2cpp_resolve_icall", "il2cpp_runtime_invoke",
+        "il2cpp_runtime_object_init_exception", "il2cpp_set_commandline_arguments",
+        "il2cpp_set_commandline_arguments_utf16", "il2cpp_set_config", "il2cpp_set_config_dir",
+        "il2cpp_set_data_dir", "il2cpp_set_find_plugin_callback", "il2cpp_set_memory_callbacks",
+        "il2cpp_set_temp_dir", "il2cpp_string_chars", "il2cpp_string_length", "il2cpp_string_new",
+        "il2cpp_string_new_len", "il2cpp_string_new_utf16", "il2cpp_string_new_wrapper",
+        "il2cpp_unity_install_unitytls_interface", "il2cpp_unity_liveness_allocate_struct",
+        "il2cpp_value_box",
+    };
+    if (!strcmp(sym, "il2cpp_gc_wbarrier_set_field")) return S1EK_WBARRIER;
+    if (!strcmp(sym, "il2cpp_method_get_name")) return S1EK_METHOD_NAME;
+    if (!strcmp(sym, "il2cpp_runtime_invoke_convert_args")) return S1EK_INVOKE_CONV;
+    if (!strcmp(sym, "il2cpp_domain_get_assemblies") || !strcmp(sym, "il2cpp_class_get_methods") ||
+        !strcmp(sym, "il2cpp_class_get_fields") || !strcmp(sym, "il2cpp_class_get_properties") ||
+        !strcmp(sym, "il2cpp_class_get_interfaces")) return S1EK_ITER;
+    if (!strncmp(sym, "il2cpp_profiler_install", 23)) return S1EK_FULL;
+    for (size_t i = 0; i < sizeof(k_full) / sizeof(k_full[0]); ++i) {
+        if (!strcmp(sym, k_full[i])) return S1EK_FULL;
+    }
+    return s1_trace_il2cpp() ? S1EK_FULL : S1EK_PLAIN;
+}
 
 uint64_t s1_il2cpp_trampoline_dyn(
     const char *sym,
@@ -1534,23 +1624,55 @@ uint64_t s1_il2cpp_trampoline_dyn(
         rt = ensure_runtime();
         if (!rt) return 0;
     }
-    t_last_il2cpp_sym = sym;
     uintptr_t h = (((uintptr_t)sym >> 3) * UINT64_C(2654435761)) & (S1_EXP_CACHE_SIZE - 1u);
     uint64_t va = 0;
+    uint8_t kind = S1EK_FULL;
+    int cached = 0;
     for (uint32_t probe = 0; probe < 16; ++probe) {
         S1ExpCacheSlot *s = &g_exp_cache[(h + probe) & (S1_EXP_CACHE_SIZE - 1u)];
-        if (s->sym == sym) { va = s->va; break; }
-        if (!s->sym) {
-            va = s1_resolve_pe_export(rt, sym);
+        const char *have = __atomic_load_n(&s->sym, __ATOMIC_ACQUIRE);
+        if (have == sym) { va = s->va; kind = s->kind; cached = 1; break; }
+        if (!have) break;
+    }
+    if (__builtin_expect(!cached, 0)) {
+        va = s1_resolve_pe_export(rt, sym);
+        kind = s1_exp_classify(sym);
+        pthread_mutex_lock(&g_exp_cache_lock);
+        for (uint32_t probe = 0; va && probe < 16; ++probe) {
+            S1ExpCacheSlot *s = &g_exp_cache[(h + probe) & (S1_EXP_CACHE_SIZE - 1u)];
+            if (s->sym == sym) break; /* another thread was faster */
+            if (s->sym) continue;
             s->va = va;
+            s->kind = kind;
             __atomic_store_n(&s->sym, sym, __ATOMIC_RELEASE);
             break;
         }
+        pthread_mutex_unlock(&g_exp_cache_lock);
     }
-    if (!va) va = s1_resolve_pe_export(rt, sym);
     if (!va) {
         S1_LOG("WARNING: PE export '%s' not found in GameAssembly.dll", sym);
         return 0;
+    }
+
+    if (kind == S1EK_WBARRIER) {
+        if (a1 >= UINT64_C(0x10000)) *(uint64_t *)(uintptr_t)a1 = a2;
+        return 0;
+    }
+    if (kind != S1EK_FULL && a0 && a0 != S1_SYNTH_AUDIO_MOBILE_CLASS &&
+        a0 != S1_SYNTH_MUTE_ENABLED && a0 != S1_SYNTH_MUTE_CHANGED) {
+        t_last_il2cpp_sym = sym;
+        if (kind == S1EK_ITER) {
+            if (a1) s1_guest_register_host(rt, (void *)(uintptr_t)a1, 16, 1);
+        } else if (kind == S1EK_INVOKE_CONV) {
+            if (a1) s1_guest_register_host(rt, (void *)(uintptr_t)a1, 64, 1);
+            if (a2) s1_guest_register_host(rt, (void *)(uintptr_t)a2, 128, 1);
+            if (a3) s1_guest_register_host(rt, (void *)(uintptr_t)a3, 64, 1);
+        }
+        uint64_t rax = 0, steps = 0;
+        int rc = s1_call_win64_6(rt, va, a0, a1, a2, a3, a4, a5, &rax, &steps);
+        if (__builtin_expect(rc != SE_OK, 0)) rax = s1_il2cpp_call_failed(rt, sym, va, a0, rc, steps, rax);
+        if (kind == S1EK_METHOD_NAME && !rax) return (uint64_t)(uintptr_t)"";
+        return rax;
     }
     return s1_il2cpp_trampoline(sym, va, a0, a1, a2, a3, a4, a5);
 }

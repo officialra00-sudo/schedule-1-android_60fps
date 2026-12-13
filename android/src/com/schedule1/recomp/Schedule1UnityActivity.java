@@ -208,7 +208,30 @@ public class Schedule1UnityActivity extends UnityPlayerActivity {
         if (!base.contains("-force-vulkan")) {
             base = base.isEmpty() ? "-force-vulkan" : (base + " -force-vulkan");
         }
+        if (!base.contains("-job-worker-count") && hasOnlyFastCores()) {
+            /* Unity pins main, job and gfx threads to the "big" cores only. On 2+6 all-big SoCs
+             * (Snapdragon 8 Elite class) that squeezes everything onto two cores while six 3.6 GHz
+             * cores idle, so the main thread loses time waiting for a core and for its jobs. */
+            base += " -job-worker-count 4 -platform-android-jobworker-affinity any"
+                  + " -platform-android-gfxdeviceworker-affinity any";
+        }
+        Log.i(TAG, "Unity command line: " + base);
         return base;
+    }
+
+    /** True if even the slowest of at least 8 cores reaches 3 GHz (no efficiency cores). */
+    private static boolean hasOnlyFastCores() {
+        int cores = Runtime.getRuntime().availableProcessors();
+        if (cores < 8) return false;
+        for (int i = 0; i < cores; i++) {
+            File f = new File("/sys/devices/system/cpu/cpu" + i + "/cpufreq/cpuinfo_max_freq");
+            try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f))) {
+                if (Long.parseLong(r.readLine().trim()) < 3_000_000L) return false;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private int gpButtons = 0;
